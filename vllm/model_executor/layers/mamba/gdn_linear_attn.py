@@ -902,8 +902,11 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         num_actual_tokens = attn_metadata.num_actual_tokens
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
-        b = b[:num_actual_tokens]
-        a = a[:num_actual_tokens]
+        # Susono (linear_num_value_heads == linear_num_key_heads) can produce
+        # non-contiguous a/b here; the packed decode kernel requires last-dim
+        # contiguity. .contiguous() preserves the logical [T, H] layout.
+        b = b[:num_actual_tokens].contiguous()
+        a = a[:num_actual_tokens].contiguous()
 
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)

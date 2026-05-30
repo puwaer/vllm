@@ -194,9 +194,17 @@ class SusonoNgramHashMapping(nn.Module):
             config.engram_n_head_per_ngram,
             config.engram_max_ngram_size,
         )
+        # NOTE: vLLM initializes the model under a `torch.device("cuda")`
+        # default-device context, so tensor-creation ops default to CUDA.
+        # The seeded RNG generator below is a CPU generator, so we must force
+        # CPU creation to avoid a generator/output device mismatch. The
+        # `multipliers` buffer is moved to the compute device in forward()
+        # via `.to(device)`, so keeping it on CPU here is fine.
         gen = torch.Generator()
         gen.manual_seed(config.engram_seed * 10007 + layer_id * 1009)
-        mults = torch.randint(1, 2**31, shape, generator=gen, dtype=torch.long)
+        mults = torch.randint(
+            1, 2**31, shape, generator=gen, dtype=torch.long, device="cpu"
+        )
         mults = mults * 2 + 1  # ensure odd
         return mults
 
@@ -397,6 +405,28 @@ def _get_susono_perm_mats(n: int, device: torch.device) -> torch.Tensor:
     return _susono_perm_mats_cache[key]
 
 
+class _SusonoPlainRMSNorm(nn.Module):
+    """Pure-torch (1+weight) RMSNorm, identical to HF SusonoRMSNorm.
+
+    Used for the mHC stream norm whose dim is n*hidden_size (uniquely large,
+    e.g. 8192). Avoids the fused GemmaRMSNorm CustomOp CUDA kernel, which may
+    dispatch/behave differently at this non-standard size under the model's
+    custom_ops=['all'] config.
+    """
+
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(dim))
+        self.variance_epsilon = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        x = x.to(torch.float32)
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
+        x = x * (1.0 + self.weight.to(torch.float32))
+        return x.to(orig_dtype)
+
+
 class SusonoMHC(nn.Module):
     """MHC-Lite manifold-constrained hyper-connections."""
 
@@ -418,8 +448,11 @@ class SusonoMHC(nn.Module):
 
         init_idx = layer_index % n
 
-        # Concatenated-streams RMSNorm: input dim n*D
-        self.norm = nn.RMSNorm(hidden_size * n, eps=rms_norm_eps)
+        # Concatenated-streams RMSNorm: input dim n*D.
+        # NOTE: must use SusonoRMSNorm (GemmaRMSNorm, output*(1+weight)) to match
+        # the HF mHC norm. Plain nn.RMSNorm (output*weight) would zero the signal
+        # since the checkpoint norm weights are trained around 0.
+        self.norm = _SusonoPlainRMSNorm(hidden_size * n, eps=rms_norm_eps)
 
         # Width-connection static parameters: first n are H_pre gates,
         # next n! are softmax logits over permutations for H_res.
@@ -441,7 +474,8 @@ class SusonoMHC(nn.Module):
         init_beta[init_idx] = 1.0
         self.static_beta = nn.Parameter(init_beta)
         self.dynamic_beta_fn = nn.Parameter(torch.zeros(hidden_size * n, n))
-        self.beta_scale = nn.Parameter(torch.ones(1) * 1e-2)
+        # checkpoint key is `h_post_scale` (transformers SusonoMHC naming).
+        self.h_post_scale = nn.Parameter(torch.ones(1) * 1e-2)
 
     def forward(self, X: torch.Tensor) -> tuple[torch.Tensor, "callable"]:
         """X: [n, T, D] → (branch_input [T, D], add_residual closure).
@@ -458,18 +492,20 @@ class SusonoMHC(nn.Module):
         X_perm = X.permute(1, 0, 2).reshape(T, n * D)
         normed = self.norm(X_perm)
 
-        # Dynamic widths: [T, n + n!]
-        dynamic = normed.to(self.dynamic_alpha_fn.dtype) @ self.dynamic_alpha_fn
-        # Combine with static via small scales
-        widths = (
-            dynamic * self.pre_branch_scale
-            + self.static_alpha.to(dynamic.dtype).unsqueeze(0)
-        )
-        alpha_pre = torch.sigmoid(widths[:, :n])  # [T, n]
-        res_logits = widths[:, n:] * (
-            self.residual_scale / self.pre_branch_scale.clamp(min=1e-12)
-        )
-        res_coeff = torch.softmax(res_logits, dim=-1)  # [T, n!]
+        # Dynamic widths: [T, n + n!]. Apply the pre/res scales SEPARATELY to
+        # match the HF SusonoMHC. (The previous combined-`widths` trick scaled the
+        # static residual logits by residual_scale/pre_branch_scale, which only
+        # equals HF when pre_branch_scale == residual_scale.)
+        wc = normed.to(self.dynamic_alpha_fn.dtype) @ self.dynamic_alpha_fn
+        static = self.static_alpha.to(wc.dtype)
+        # H_pre: per-stream sigmoid gates
+        alpha_pre = torch.sigmoid(
+            self.pre_branch_scale * wc[:, :n] + static[:n]
+        )  # [T, n]
+        # H_res: softmax over n! permutation weights
+        res_coeff = torch.softmax(
+            self.residual_scale * wc[:, n:] + static[n:], dim=-1
+        )  # [T, n!]
 
         # H_res: convex combination over n! permutation matrices → [T, n, n]
         P = _get_susono_perm_mats(n, device).to(res_coeff.dtype)  # [n!, n, n]
@@ -487,7 +523,7 @@ class SusonoMHC(nn.Module):
         # Depth-connection beta closure
         dyn_beta = normed.to(self.dynamic_beta_fn.dtype) @ self.dynamic_beta_fn
         beta = (
-            dyn_beta * self.beta_scale
+            dyn_beta * self.h_post_scale
             + self.static_beta.to(dyn_beta.dtype).unsqueeze(0)
         )
         beta = 2.0 * torch.sigmoid(beta)  # [T, n]
@@ -548,10 +584,12 @@ class SusonoSparseMoeBlock(nn.Module):
             prefix=f"{prefix}.gate",
         )
 
+        # Susono's shared-expert gate has a bias (checkpoint:
+        # mlp.shared_expert_gate.bias, init from moe_shared_expert_gate_bias_init).
         self.shared_expert_gate = ReplicatedLinear(
             config.hidden_size,
             1,
-            bias=False,
+            bias=True,
             quant_config=None,
             prefix=f"{prefix}.shared_expert_gate",
         )
@@ -1114,23 +1152,57 @@ class SusonoModel(nn.Module, EagleModelMixin):
             if name.startswith("mtp."):
                 continue
 
-            # Skip non-persistent Engram buffers that are regenerated at init
-            # (ngram_hash.multipliers / .offsets) — they are not saved by
-            # the HF reference either, but be defensive.
-            if any(
-                tail in name
-                for tail in (
-                    ".ngram_hash.multipliers",
-                    ".ngram_hash.offsets",
-                )
-            ):
-                continue
+            # NOTE: ngram_hash.multipliers / .offsets ARE saved in the checkpoint
+            # (HF registers them as persistent buffers and loads them). They must
+            # be loaded here — regenerating from the seed can diverge from the
+            # trained values across torch versions, corrupting the Engram hash.
 
             # Remapping the name of FP8 kv-scale.
             if name.endswith("scale"):
                 name = maybe_remap_kv_scale_name(name, params_dict)
                 if name is None:
                     continue
+
+            # Susono stores MoE experts as stacked, gate-up-fused 3D tensors:
+            #   experts.gate_up_proj : [E, 2*I, H]  (rows [:I]=gate->w1, [I:]=up->w3)
+            #   experts.down_proj    : [E, H, I]     (-> w2)
+            # vLLM FusedMoE expects per-expert w13_weight / w2_weight, so load
+            # each expert/shard explicitly (the qwen-style per-expert ckpt
+            # mapping does not match this fused/stacked layout).
+            if ".mlp.experts.gate_up_proj" in name or ".mlp.experts.down_proj" in name:
+                is_gate_up = name.endswith("gate_up_proj")
+                if is_gate_up:
+                    param_name = name.replace(
+                        "experts.gate_up_proj", "experts.w13_weight"
+                    )
+                else:
+                    param_name = name.replace(
+                        "experts.down_proj", "experts.w2_weight"
+                    )
+                if is_pp_missing_parameter(param_name, self):
+                    continue
+                param = params_dict[param_name]
+                weight_loader = param.weight_loader
+                num_local_experts = loaded_weight.shape[0]
+                if is_gate_up:
+                    half = loaded_weight.shape[1] // 2
+                    for eid in range(num_local_experts):
+                        weight_loader(
+                            param, loaded_weight[eid][:half], param_name,
+                            shard_id="w1", expert_id=eid,
+                        )
+                        weight_loader(
+                            param, loaded_weight[eid][half:], param_name,
+                            shard_id="w3", expert_id=eid,
+                        )
+                else:
+                    for eid in range(num_local_experts):
+                        weight_loader(
+                            param, loaded_weight[eid], param_name,
+                            shard_id="w2", expert_id=eid,
+                        )
+                loaded_params.add(param_name)
+                continue
 
             is_susono_extra = any(s in name for s in susono_extra_substrings)
 
