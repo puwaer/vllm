@@ -1002,8 +1002,11 @@ if _build_custom_ops():
     ext_modules.append(CMakeExtension(name="vllm._C"))
     # also _is_hip() once https://github.com/vllm-project/vllm/issues/35163 is
     # fixed
-    if _is_cuda():
-        ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
+    # NeMo torch 2.10.0a0 は stable-ABI マクロ TORCH_BOX を欠くため
+    # _C_stable_libtorch (permute_cols / fp8・int8 per-token-group quant 専用) は
+    # ビルド不可。Susono bf16 推論には不要なのでビルド対象から除外する。
+    # if _is_cuda():
+    #     ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
 
 package_data = {
     "vllm": [

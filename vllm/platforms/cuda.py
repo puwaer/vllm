@@ -19,7 +19,13 @@ from typing_extensions import ParamSpec
 
 # import custom ops, trigger op registration
 import vllm._C  # noqa
-import vllm._C_stable_libtorch  # noqa
+
+# NeMo torch 2.10.0a0 では _C_stable_libtorch を未ビルド (TORCH_BOX 不在)。
+# bf16 推論では不要なので import 失敗を許容する。
+try:
+    import vllm._C_stable_libtorch  # noqa
+except ImportError:
+    pass
 from vllm.logger import init_logger
 from vllm.utils.import_utils import import_pynvml
 from vllm.utils.torch_utils import cuda_device_count_stateless
